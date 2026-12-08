@@ -31,7 +31,7 @@ def create_parser():
     parser.add_argument(
         "--check-nextcloud",
         action="store_true",
-        help="create the configured Nextcloud folders and exit",
+        help="create the upload folder and check the transcription provider",
     )
     return parser
 
@@ -58,11 +58,11 @@ def main(argv=None):
     if args.check_nextcloud:
         try:
             nextcloud.ensure_folder(settings.upload_folder)
-            nextcloud.ensure_folder(settings.effective_transcript_folder)
+            nextcloud.check_task_type()
         except NextcloudError as error:
             print("Nextcloud check failed: {}".format(error), file=sys.stderr)
             return 1
-        print("Nextcloud folders are ready")
+        print("Nextcloud upload folder and transcription provider are ready")
         return 0
 
     try:

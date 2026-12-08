@@ -36,8 +36,6 @@ class Settings:
     include_own: bool = True
     include_groups: bool = True
     upload_folder: str = "Signal Voice Messages"
-    transcript_folder: str = ""
-    transcript_names: Tuple[str, ...] = ("{stem}.txt",)
     poll_interval: float = 30.0
     transcript_timeout: float = 86400.0
     cleanup: bool = True
@@ -51,11 +49,6 @@ class Settings:
     @property
     def attachment_path(self):
         return os.path.join(expand_path(self.signal_data_path), "attachments")
-
-    @property
-    def effective_transcript_folder(self):
-        return self.transcript_folder or self.upload_folder
-
 
 def _read_password(section, config_path):
     password = section.get("password", "")
@@ -115,13 +108,6 @@ def load_settings(config_file=None, signal_account=None):
                 ", ".join(TRANSCRIBE_MODES)
             )
         )
-    names = tuple(
-        name.strip() for name in nextcloud.get("transcriptnames", "{stem}.txt").split(",")
-        if name.strip()
-    )
-    if not names:
-        raise ConfigurationError("Configuration error -- [NEXTCLOUD] transcriptnames is empty")
-
     try:
         settings = Settings(
             signal_number=signal_number,
@@ -136,8 +122,6 @@ def load_settings(config_file=None, signal_account=None):
             include_own=signal.getboolean("includeown", fallback=True),
             include_groups=signal.getboolean("includegroups", fallback=True),
             upload_folder=nextcloud.get("uploadfolder", "Signal Voice Messages").strip("/"),
-            transcript_folder=nextcloud.get("transcriptfolder", "").strip("/"),
-            transcript_names=names,
             poll_interval=nextcloud.getfloat("pollinterval", fallback=30.0),
             transcript_timeout=nextcloud.getfloat("timeout", fallback=86400.0),
             cleanup=nextcloud.getboolean("cleanup", fallback=True),
@@ -163,8 +147,6 @@ def load_settings(config_file=None, signal_account=None):
 def _check_templates(settings):
     checks = [("[REPLY] template", settings.reply_template,
                {"transcript": "", "part": "", "index": 1, "count": 1})]
-    checks += [("[NEXTCLOUD] transcriptnames", name, {"stem": "x", "name": "x.aac"})
-               for name in settings.transcript_names]
     for option, template, values in checks:
         try:
             template.format(**values)
