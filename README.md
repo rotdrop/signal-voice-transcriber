@@ -143,3 +143,7 @@ See `config_default.ini` for all options. Highlights:
 ```sh
 python -m unittest discover -s tests
 ```
+
+## License
+
+This project is licensed under the GNU Affero General Public License v3.0 or later.
