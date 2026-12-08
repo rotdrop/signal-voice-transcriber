@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signal-voice-transcriber"
+dynamic = ["version"]
+description = "Transcribe Signal voice messages via signal-cli and a Nextcloud workflow"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+signal-voice-transcriber = "signal_voice_transcriber.cli:main"
+
+[tool.setuptools]
+packages = ["signal_voice_transcriber"]
+
+[tool.setuptools.dynamic]
+version = {attr = "signal_voice_transcriber.__version__"}
+
+[tool.setuptools.data-files]
+"share/signal-voice-transcriber" = ["config_default.ini"]
