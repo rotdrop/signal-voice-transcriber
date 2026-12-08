@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from signal_voice_transcriber.config import Settings
 from signal_voice_transcriber.daemon import TranscriberDaemon
@@ -15,6 +16,10 @@ class FakeNextcloud:
         self.files = {}
         self.folders = set()
         self.fail_uploads = False
+        self.fail_schedule_after_create = False
+        self.fail_cleanup = False
+        self.tasks = {}
+        self.task_custom_ids = {}
 
     def ensure_folder(self, path):
         self.folders.add(path)
@@ -24,11 +29,36 @@ class FakeNextcloud:
             raise NextcloudError("offline")
         self.files[path] = data
 
-    def download(self, path):
-        return self.files.get(path)
-
     def delete(self, path):
+        if self.fail_cleanup:
+            raise NextcloudError("offline")
         self.files.pop(path, None)
+
+    def file_id(self, path):
+        return list(self.files).index(path) + 1
+
+    def find_tasks(self, custom_id):
+        return [self.tasks[task_id] for task_id in self.task_custom_ids.get(custom_id, [])]
+
+    def schedule_task(self, file_id, custom_id):
+        task_id = len(self.tasks) + 1
+        task = {"id": task_id, "status": "STATUS_SCHEDULED"}
+        self.tasks[task_id] = task
+        self.task_custom_ids.setdefault(custom_id, []).append(task_id)
+        if self.fail_schedule_after_create:
+            raise NextcloudError("connection lost")
+        return task
+
+    def get_task(self, task_id):
+        return self.tasks[task_id]
+
+    def delete_task(self, task_id):
+        if self.fail_cleanup:
+            raise NextcloudError("offline")
+        self.tasks.pop(task_id, None)
+
+    def complete(self, task_id, text):
+        self.tasks[task_id].update(status="STATUS_SUCCESSFUL", output={"output": text})
 
 
 class FakeSignal:
@@ -99,7 +129,7 @@ class DaemonTests(unittest.TestCase):
         self.daemon.poll()
         self.assertEqual(self.signal.sent, [])
 
-        self.nextcloud.files["Signal Voice Messages/1700000000000-abc.txt"] = b" Hello world\n"
+        self.nextcloud.complete(1, " Hello world\n")
         self.daemon.poll()
         self.assertEqual(self.signal.sent, [{
             "text": "\U0001f399\ufe0f Transcript:\nHello world", "recipient": "+123",
@@ -108,6 +138,7 @@ class DaemonTests(unittest.TestCase):
         }])
         self.assertEqual(len(self.daemon.jobs), 0)
         self.assertEqual(self.nextcloud.files, {})
+        self.assertEqual(self.nextcloud.tasks, {})
 
     def test_only_voice_notes_are_selected_by_default(self):
         self.daemon.handle_event(incoming([
@@ -125,7 +156,8 @@ class DaemonTests(unittest.TestCase):
 
     def test_group_reply_and_multiple_parts(self):
         self.daemon.handle_event(incoming([voice("abc.aac"), voice("def.aac")], group="G1"))
-        self.nextcloud.files["Signal Voice Messages/1700000000000-def.txt"] = b"second"
+        self.daemon.poll()
+        self.nextcloud.complete(2, "second")
         self.daemon.poll()
         self.assertEqual(len(self.signal.sent), 1)
         self.assertEqual(self.signal.sent[0]["group_id"], "G1")
@@ -134,8 +166,9 @@ class DaemonTests(unittest.TestCase):
     def test_own_sent_messages_reply_to_conversation_or_note_to_self(self):
         self.daemon.handle_event(sent([voice("abc.aac")], "+555"))
         self.daemon.handle_event(sent([voice("def.aac")], "+999"))
-        for stem in ("abc", "def"):
-            self.nextcloud.files["Signal Voice Messages/1700000000000-{}.txt".format(stem)] = b"t"
+        self.daemon.poll()
+        for task_id in (1, 2):
+            self.nextcloud.complete(task_id, "t")
         self.daemon.poll()
         targets = sorted(((m["recipient"] or ""), m["note_to_self"], m["quote_author"]) for m in self.signal.sent)
         self.assertEqual(targets, [("", True, "+999"), ("+555", False, "+999")])
@@ -159,7 +192,8 @@ class DaemonTests(unittest.TestCase):
 
     def test_failed_send_is_retried(self):
         self.daemon.handle_event(incoming([voice()]))
-        self.nextcloud.files["Signal Voice Messages/1700000000000-abc.txt"] = b"hi"
+        self.daemon.poll()
+        self.nextcloud.complete(1, "hi")
         self.signal.fail = True
         self.daemon.poll()
         self.assertEqual(len(self.daemon.jobs), 1)
@@ -174,6 +208,7 @@ class DaemonTests(unittest.TestCase):
         daemon.handle_event(incoming([voice()]))
         self.now += self.settings.transcript_timeout + 1
         daemon.poll()
+        daemon.poll()
         self.assertEqual([m["text"] for m in self.signal.sent], ["No transcript"])
         self.assertEqual(len(daemon.jobs), 0)
 
@@ -185,6 +220,81 @@ class DaemonTests(unittest.TestCase):
     def test_invalid_attachment_id_is_rejected(self):
         self.daemon.handle_event(incoming([voice("../secret")]))
         self.assertEqual(len(self.daemon.jobs), 0)
+
+    def test_scheduling_response_loss_reconciles_after_restart(self):
+        self.nextcloud.fail_schedule_after_create = True
+        self.daemon.handle_event(incoming([voice()]))
+        self.daemon.poll()
+        self.assertEqual(len(self.nextcloud.tasks), 1)
+        restarted = self.make_daemon()
+        restarted.poll()
+        self.assertEqual(len(self.nextcloud.tasks), 1)
+        self.nextcloud.complete(1, "recovered")
+        restarted.poll()
+        self.assertEqual(len(self.signal.sent), 1)
+
+    def test_cleanup_retries_after_restart_without_sending_twice(self):
+        self.daemon.handle_event(incoming([voice()]))
+        self.daemon.poll()
+        self.nextcloud.complete(1, "hi")
+        self.nextcloud.fail_cleanup = True
+        self.daemon.poll()
+        self.assertEqual(len(self.signal.sent), 1)
+        self.nextcloud.fail_cleanup = False
+        restarted = self.make_daemon()
+        restarted.poll()
+        self.assertEqual(len(self.signal.sent), 1)
+        self.assertEqual(len(restarted.jobs), 0)
+        self.assertEqual(self.nextcloud.files, {})
+        self.assertEqual(self.nextcloud.tasks, {})
+
+    def test_failed_task_retries_failure_notice_and_retains_remote_data(self):
+        from dataclasses import replace
+        daemon = self.make_daemon(replace(self.settings, failure_text="No transcript"))
+        daemon.handle_event(incoming([voice()]))
+        daemon.poll()
+        self.nextcloud.tasks[1]["status"] = "STATUS_FAILED"
+        daemon.poll()
+        self.signal.fail = True
+        daemon.poll()
+        self.assertEqual(len(daemon.jobs), 1)
+        self.signal.fail = False
+        daemon.poll()
+        self.assertEqual(self.signal.sent[0]["text"], "No transcript")
+        self.assertTrue(self.nextcloud.files)
+        self.assertTrue(self.nextcloud.tasks)
+
+    def test_empty_transcript_is_a_failure(self):
+        self.daemon.handle_event(incoming([voice()]))
+        self.daemon.poll()
+        self.nextcloud.complete(1, "  ")
+        self.daemon.poll()
+        self.daemon.poll()
+        self.assertEqual(self.signal.sent, [])
+        self.assertEqual(len(self.daemon.jobs), 0)
+
+    def test_missing_task_sends_failure_notice(self):
+        from dataclasses import replace
+        daemon = self.make_daemon(replace(self.settings, failure_text="No transcript"))
+        daemon.handle_event(incoming([voice()]))
+        daemon.poll()
+        with patch.object(self.nextcloud, "get_task", side_effect=NextcloudError("missing", 404)):
+            daemon.poll()
+        daemon.poll()
+        self.assertEqual(self.signal.sent[0]["text"], "No transcript")
+        self.assertEqual(len(daemon.jobs), 0)
+
+    def test_cleanup_disabled_retains_audio_and_task(self):
+        from dataclasses import replace
+        daemon = self.make_daemon(replace(self.settings, cleanup=False))
+        daemon.handle_event(incoming([voice()]))
+        daemon.poll()
+        self.nextcloud.complete(1, "hi")
+        daemon.poll()
+        self.assertEqual(len(daemon.jobs), 0)
+        self.assertEqual(len(self.signal.sent), 1)
+        self.assertTrue(self.nextcloud.files)
+        self.assertTrue(self.nextcloud.tasks)
 
 
 if __name__ == "__main__":

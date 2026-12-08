@@ -23,8 +23,7 @@ class ConfigTests(unittest.TestCase):
         settings = load_settings(self.write(text), signal_account="+999")
         self.assertEqual(settings.signal_number, "+999")
         self.assertEqual(settings.nextcloud_password, "app-password")
-        self.assertEqual(settings.effective_transcript_folder, "Signal Voice Messages")
-        self.assertEqual(settings.transcript_names, ("{stem}.txt",))
+        self.assertEqual(settings.upload_folder, "Signal Voice Messages")
         self.assertTrue(settings.reply_template.endswith(":\n{transcript}"))
         self.assertEqual(settings.exclude, ("+1234567",))
 
@@ -33,7 +32,6 @@ class ConfigTests(unittest.TestCase):
         load_settings(self.write(base))
         for broken in (
             base.replace("password=p\n", ""),
-            base + "transcriptnames = {unknown}.txt\n",
             base + "[REPLY]\ntemplate = {nope}\n",
             base.replace("signalnumber=+1", "signalnumber=+1\ntranscribe=video"),
             base + "pollinterval = 0\n",

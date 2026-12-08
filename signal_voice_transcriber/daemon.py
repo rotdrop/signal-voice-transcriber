@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import time
+import uuid
 
 from .jsonrpc_client import SignalRpcClient, SignalRpcResponseError
 from .nextcloud import NextcloudError
@@ -157,6 +158,7 @@ class TranscriberDaemon:
                 "stem": stem,
                 "remote": _join(settings.upload_folder, name),
                 "uploaded": False,
+                "customId": uuid.uuid4().hex,
                 "created": self.clock(),
                 "target": target,
                 "quoteTimestamp": timestamp,
@@ -173,7 +175,6 @@ class TranscriberDaemon:
     def _ensure_folders(self):
         if not self.folders_ready:
             self.nextcloud.ensure_folder(self.settings.upload_folder)
-            self.nextcloud.ensure_folder(self.settings.effective_transcript_folder)
             self.folders_ready = True
 
     def _upload(self, key, job):
@@ -202,17 +203,49 @@ class TranscriberDaemon:
             except OSError as error:
                 log.warning("Cannot delete attachment %s: %s", job["attachment"], error)
 
-    def _fetch_transcript(self, job):
-        folder = self.settings.effective_transcript_folder
-        for template in self.settings.transcript_names:
-            path = _join(folder, template.format(stem=job["stem"], name=job["name"]))
-            content = self.nextcloud.download(path)
-            if content is None:
-                continue
-            text = content.decode("utf-8", "replace").strip()
-            if text:
-                return path, text
-        return None, None
+    def _schedule(self, key, job):
+        if "fileId" not in job:
+            job["fileId"] = self.nextcloud.file_id(job["remote"])
+            self.jobs.put(key, job)
+        tasks = self.nextcloud.find_tasks(job["customId"])
+        if len(tasks) > 1:
+            log.warning("Multiple tasks found for %s; using the oldest", key)
+        if tasks:
+            if any(not isinstance(task, dict) or type(task.get("id")) is not int
+                   or task["id"] <= 0 for task in tasks):
+                raise NextcloudError("Invalid task ID in task list")
+            task = min(tasks, key=lambda item: item["id"])
+        else:
+            task = self.nextcloud.schedule_task(job["fileId"], job["customId"])
+        task_id = task.get("id")
+        if type(task_id) is not int or task_id <= 0:
+            raise NextcloudError("Invalid scheduled task ID")
+        job["taskId"] = task_id
+        self.jobs.put(key, job)
+        log.info("Scheduled transcription task %s for %s", task_id, key)
+
+    def _cleanup(self, key, job):
+        if not self.settings.cleanup:
+            self.jobs.remove(key)
+            return
+        for flag, action in (
+            ("taskDeleted", lambda: self.nextcloud.delete_task(job["taskId"])),
+            ("audioDeleted", lambda: self.nextcloud.delete(job["remote"])),
+        ):
+            if not job.get(flag):
+                try:
+                    action()
+                except NextcloudError as error:
+                    log.warning("Cleanup of %s failed, will retry: %s", key, error)
+                    return
+                job[flag] = True
+                self.jobs.put(key, job)
+        self.jobs.remove(key)
+
+    def _fail(self, key, job, reason):
+        log.error("Transcription failed for %s: %s", key, reason)
+        job["failed"] = True
+        self.jobs.put(key, job)
 
     # Replies
 
@@ -229,28 +262,55 @@ class TranscriberDaemon:
         )
 
     def poll(self):
-        """Upload pending audio files and post any transcripts that are ready."""
+        """Advance pending uploads, transcription tasks, replies and cleanup."""
         settings = self.settings
         for key, job in self.jobs.items():
-            if self.clock() - job["created"] > settings.transcript_timeout:
-                log.error("No transcript for %s within %ss, giving up", key, settings.transcript_timeout)
+            if job.get("replied"):
+                self._cleanup(key, job)
+                continue
+            if job.get("failed"):
                 if settings.failure_text:
                     try:
                         self._send(job, settings.failure_text)
                     except SignalRpcResponseError as error:
-                        log.error("Cannot send failure notice for %s: %s", key, error)
+                        log.error("Cannot send failure notice for %s, will retry: %s", key, error)
+                        continue
                 self.jobs.remove(key)
+                continue
+            if self.clock() - job["created"] > settings.transcript_timeout:
+                self._fail(key, job, "no transcript within {}s".format(settings.transcript_timeout))
                 continue
             if not job["uploaded"]:
                 self._upload(key, job)
-                continue
+                if not job["uploaded"]:
+                    continue
             try:
-                path, transcript = self._fetch_transcript(job)
+                if "taskId" not in job:
+                    self._schedule(key, job)
+                task = self.nextcloud.get_task(job["taskId"])
             except NextcloudError as error:
-                log.warning("Cannot check transcript for %s: %s", key, error)
+                if error.status == 404 and "taskId" in job:
+                    self._fail(key, job, "Nextcloud task not found")
+                else:
+                    log.warning("Cannot process transcription for %s, will retry: %s", key, error)
                 continue
-            if transcript is None:
+            status = task.get("status")
+            if status in ("STATUS_SCHEDULED", "STATUS_RUNNING"):
                 continue
+            if status in ("STATUS_FAILED", "STATUS_CANCELLED"):
+                self._fail(key, job, "{}: {}".format(
+                    status, task.get("userFacingErrorMessage") or "no details"
+                ))
+                continue
+            if status != "STATUS_SUCCESSFUL":
+                self._fail(key, job, "unexpected task status {!r}".format(status))
+                continue
+            output = task.get("output")
+            transcript = output.get("output") if isinstance(output, dict) else None
+            if not isinstance(transcript, str) or not transcript.strip():
+                self._fail(key, job, "empty or invalid transcript")
+                continue
+            transcript = transcript.strip()
             count = job.get("count", 1)
             part = " ({}/{})".format(job.get("index", 1), count) if count > 1 else ""
             text = settings.reply_template.format(
@@ -262,10 +322,6 @@ class TranscriberDaemon:
                 log.error("Cannot send transcript for %s, will retry: %s", key, error)
                 continue
             log.info("Posted transcript for %s", key)
-            self.jobs.remove(key)
-            if settings.cleanup:
-                for remote in (job["remote"], path):
-                    try:
-                        self.nextcloud.delete(remote)
-                    except NextcloudError as error:
-                        log.warning("Cannot delete %s: %s", remote, error)
+            job["replied"] = True
+            self.jobs.put(key, job)
+            self._cleanup(key, job)
