@@ -1,0 +1,19 @@
+[Unit]
+Description=Signal voice message transcriber for %I (signal-cli JSON-RPC + Nextcloud)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Must be able to read signal-cli's attachments directory and connect to its socket.
+User=signal-cli
+Group=signal-cli
+ExecStart=/var/lib/signal-cli/venv/bin/signal-voice-transcriber --signal-account=%I
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
