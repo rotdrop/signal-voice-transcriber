@@ -1,5 +1,7 @@
 # signal-voice-transcriber
 
+**superseded by [rotdrop/signal-message-filter](https://github.com/rotdrop/signal-message-filter)**
+
 signal-voice-transcriber is a daemon that replies to Signal voice messages with
 their transcripts. It connects to the JSON-RPC Unix socket of a running
 [signal-cli](https://github.com/AsamK/signal-cli) daemon, uploads voice
